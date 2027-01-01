@@ -3,11 +3,13 @@
 
 Checks:
 - Pure UTF-8 text, valid Atmosphère section syntax ([Name] / {Master})
-- Every instruction line consists of 8-digit uppercase hex words
+- Every instruction line consists of 8-digit hex words
 - Every instruction opcode and word length conforms to Atmosphère dmnt cheat VM
-- Balanced conditional (1/8/C0 ... [21] ... 20) and loop (30 ... 31) blocks
+- Balanced conditional stack (1/8/C0 ... [single 21] ... 20) — rejects duplicate ELSE and unmatched blocks
+- Balanced loop stack (30 ... 31) — rejects nested reuse of the same loop register and unclosed loops
 - No section exceeds 1024 words (Atmosphère / MNG CHEAT_MAX_WORDS)
-- No branch instruction in code writes targets outside main's text segment (when --max-rx is given)
+- Tracks loaded registers (mirroring MNG cheats.c classify()) so static main writes using any
+  unloaded register (not only R0) are checked against --max-image and --max-rx branch targets
 """
 import argparse
 import re
@@ -98,37 +100,52 @@ def validate_file(path: Path, max_rx=None, max_image=None):
             continue
         active += 1
         i = 0
-        cond_depth = 0
-        loops = set()
+        cond_stack = []  # list of bool: whether current conditional frame has already seen 21000000 (ELSE)
+        loop_stack = []  # active loop registers
+        loaded = set()   # registers written so far (mirrors MNG cheats.c classify())
         while i < len(w):
             l = insn_len(w, i)
             if not l:
                 errors.append(f'{path}: [{name}] malformed instruction {w[i]:08X} at word {i}')
                 break
             x = w[i]
-            op, t = nib(x, 0), nib(x, 1)
+            op, t, r = nib(x, 0), nib(x, 1), nib(x, 3)
             if op in (0x1, 0x8) or (op == 0xC and t == 0):
-                cond_depth += 1
+                cond_stack.append(False)
             elif op == 0x2:
                 if t == 0:
-                    cond_depth -= 1
-                    if cond_depth < 0:
+                    if not cond_stack:
                         errors.append(f'{path}: [{name}] unmatched 20000000 at word {i}')
+                    else:
+                        cond_stack.pop()
                 elif t == 1:
-                    if cond_depth <= 0:
+                    if not cond_stack:
                         errors.append(f'{path}: [{name}] 21000000 outside conditional at word {i}')
+                    elif cond_stack[-1]:
+                        errors.append(f'{path}: [{name}] duplicate 21000000 (ELSE) at word {i}')
+                    else:
+                        cond_stack[-1] = True
                 else:
                     errors.append(f'{path}: [{name}] unknown type-2 subtype {x:08X}')
             elif op == 0x3:
-                r = nib(x, 3)
                 if t == 0:
-                    loops.add(r)
-                else:
-                    if r not in loops:
-                        errors.append(f'{path}: [{name}] loop end without start for reg {r}')
+                    if r in loop_stack:
+                        errors.append(f'{path}: [{name}] duplicate loop start for active reg {r} at word {i}')
                     else:
-                        loops.discard(r)
-            elif op == 0x0 and nib(x, 2) == 0 and nib(x, 3) == 0:
+                        loop_stack.append(r)
+                    loaded.add(r)
+                else:
+                    if not loop_stack or r not in loop_stack:
+                        errors.append(f'{path}: [{name}] loop end without start for reg {r} at word {i}')
+                    elif loop_stack[-1] != r:
+                        errors.append(f'{path}: [{name}] improperly nested loop end for reg {r} (expected {loop_stack[-1]}) at word {i}')
+                    else:
+                        loop_stack.pop()
+            elif op in (0x4, 0x5, 0x7, 0x9):
+                loaded.add(r)
+            elif op == 0xC and t != 0:
+                loaded.update(range(16))  # conservative: restored from saved regs
+            elif op == 0x0 and nib(x, 2) == 0 and r not in loaded:
                 off = ((x & 0xFF) << 32) | w[i + 1]
                 if max_image is not None and off + t > max_image:
                     errors.append(f'{path}: [{name}] write {off:#x}+{t} past image {max_image:#x}')
@@ -144,10 +161,10 @@ def validate_file(path: Path, max_rx=None, max_image=None):
                             if dest < 0 or dest >= max_rx:
                                 errors.append(f'{path}: [{name}] branch at {off+4*j:#x} leaves main_rx -> {dest:#x}')
             i += l
-        if cond_depth != 0:
-            errors.append(f'{path}: [{name}] unbalanced conditionals (depth={cond_depth})')
-        if loops:
-            errors.append(f'{path}: [{name}] unclosed loops: {sorted(loops)}')
+        if cond_stack:
+            errors.append(f'{path}: [{name}] unbalanced conditionals (depth={len(cond_stack)})')
+        if loop_stack:
+            errors.append(f'{path}: [{name}] unclosed loops: {loop_stack}')
 
     return len(sections), active, errors
 
